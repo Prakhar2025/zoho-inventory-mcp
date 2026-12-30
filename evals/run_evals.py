@@ -23,8 +23,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from agent.runner import (
-    DEFAULT_MODEL_ID,
     make_agent,
+    resolve_model_id,
     start_mcp_client,
     used_tool_names,
 )
@@ -42,12 +42,20 @@ def load_cases(filter_id: str | None) -> list[dict]:
     return cases
 
 
-def score(case: dict, answer: str, used: set[str]) -> tuple[bool, list[str], list[str]]:
+def score(case: dict, answer: str, used: set[str]) -> tuple[bool, list[str], list[str], list[str]]:
+    folded = answer.casefold()
     missing_tools = [tool for tool in case.get("expected_tools", []) if tool not in used]
     missing_mentions = [
-        mention for mention in case.get("must_mention", []) if mention.casefold() not in answer.casefold()
+        mention for mention in case.get("must_mention", []) if mention.casefold() not in folded
     ]
-    return (not missing_tools and not missing_mentions), missing_tools, missing_mentions
+    any_list = case.get("must_mention_any", [])
+    if any_list and not any(item.casefold() in folded for item in any_list):
+        missing_mentions.append(f"any_of({', '.join(any_list)})")
+    forbidden_hits = [
+        phrase for phrase in case.get("must_not_mention", []) if phrase.casefold() in folded
+    ]
+    passed = not missing_tools and not missing_mentions and not forbidden_hits
+    return passed, missing_tools, missing_mentions, forbidden_hits
 
 
 def main() -> int:
@@ -73,7 +81,7 @@ def main() -> int:
                 error = None
             except Exception as exc:  # noqa: BLE001
                 answer, used, error = "", set(), f"{type(exc).__name__}: {str(exc)[:120]}"
-            passed, missing_tools, missing_mentions = score(case, answer, used)
+            passed, missing_tools, missing_mentions, forbidden_hits = score(case, answer, used)
             rows.append(
                 {
                     "id": case["id"],
@@ -82,6 +90,7 @@ def main() -> int:
                     "used": sorted(used),
                     "missing_tools": missing_tools,
                     "missing_mentions": missing_mentions,
+                    "forbidden_hits": forbidden_hits,
                     "answer": answer,
                     "error": error,
                     "seconds": round(time.perf_counter() - started, 1),
@@ -107,7 +116,7 @@ def write_report(rows: list[dict], passed_count: int, total: int) -> None:
         "",
         (
             f"Run: {datetime.now(UTC).isoformat(timespec='seconds')} | "
-            f"model: {DEFAULT_MODEL_ID} | result: {passed_count}/{total} passed"
+            f"model: {resolve_model_id()} | result: {passed_count}/{total} passed"
         ),
         "",
         "| Case | Result | Tools used | Notes |",
@@ -122,6 +131,8 @@ def write_report(rows: list[dict], passed_count: int, total: int) -> None:
             notes.append(f"missing tools: {', '.join(row['missing_tools'])}")
         if row["missing_mentions"]:
             notes.append(f"missing mentions: {', '.join(row['missing_mentions'])}")
+        if row.get("forbidden_hits"):
+            notes.append(f"forbidden: {', '.join(row['forbidden_hits'])}")
         lines.append(
             f"| {row['id']} | {result} | {', '.join(row['used']) or '-'} | {'; '.join(notes) or '-'} |"
         )

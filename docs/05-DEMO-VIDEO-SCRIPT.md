@@ -35,11 +35,11 @@ Show `logs/audit.jsonl` (open in editor): every call with arguments and timings.
 
 ## 1:25 to 2:00: Engineering quality (screen: terminal)
 
-Run `python -m pytest -q` (39 passed), then `python evals/run_evals.py` (16/16).
+Run `python -m pytest -q` (60 passed), then `python evals/run_evals.py` (16/16).
 
-> "39 hermetic unit tests cover the token refresh race, retry policy, pagination, and
-> error mapping. And because an agent demo without evals is just a vibe, there is a
-> 16-case eval suite scoring real merchant questions on tool usage and answer facts.
+> "60 hermetic unit tests cover the token refresh race, pacing lock, retry policy, ID validation,
+> PII redaction, and quota guard. And because an agent demo without evals is just a vibe, there is
+> a 16-case eval suite with negative checks, currency assertions, and deterministic order sums.
 > Current run: 16 out of 16."
 
 Mention one design point:

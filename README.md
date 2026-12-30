@@ -9,6 +9,8 @@ rate-limit handling, structured errors, an audit log, and an eval suite.
 Built as the assignment submission for the **Forward Deployed Engineer, Agent Studio** role
 at Razorpay.
 
+Live hosted console: [https://d226yswxzvpqki.cloudfront.net](https://d226yswxzvpqki.cloudfront.net) (private S3 + CloudFront OAC, API Gateway, Lambda in-process mode, SSM `SecureString`, DynamoDB quota guard).
+
 Demo video: [Watch 75-second walkthrough](https://github.com/user-attachments/assets/4be3b703-05f3-499e-9593-941cc8701109) (script in [docs/05-DEMO-VIDEO-SCRIPT.md](docs/05-DEMO-VIDEO-SCRIPT.md)).
 
 ## The merchant problem this solves
@@ -34,13 +36,13 @@ engineering that makes it trustworthy. Raw file in [docs/demo/zohomcp-demo.mp4](
 
 | Piece | What it is |
 | --- | --- |
-| Connector library | Async Zoho Inventory client: OAuth with single-flight refresh, client-side pacing, 429 backoff honoring Retry-After, error taxonomy the agent can react to |
-| MCP server | Six read-only tools over stdio, each annotated `readOnlyHint`, every call written to a JSONL audit log |
-| Demo agent | Strands agent on AWS Bedrock answering real merchant questions through the tools ([transcript](agent/transcript.md)) |
-| Merchant console | One-page ops UI: chat with the agent while every tool call streams into a live trace panel ([screenshot](docs/demo/console.png)) |
-| AWS hosting stack | Probe-driven CloudFormation (S3 + CloudFront + API Gateway + Lambda) with deploy and teardown scripts in [infra/](infra/README.md) |
-| Eval suite | 16 merchant questions scored on tool usage and answer facts: [16/16 pass](evals/report.md) |
-| Test suite | 48 hermetic unit tests (mocked HTTP), plus live and protocol-level smoke scripts |
+| Connector library | Async Zoho Inventory client: OAuth with `failed_token` single-flight refresh, `asyncio.Lock` + `Semaphore(1)` pacing, 429 backoff honoring Retry-After, URL-encoded ID validation, status allowlist, and deterministic `page_total` sums |
+| MCP server | Six read-only tools over stdio (shared via `tools.py` with Lambda in-process mode), each annotated `readOnlyHint`, every call written to a PII-redacted JSONL audit log |
+| Demo agent | Strands agent on AWS Bedrock (Nova 2 Lite, `max_tokens=450`) answering real merchant questions ([transcript](agent/transcript.md)) |
+| Merchant console | One-page ops UI: chat with the agent while every tool call streams into a live trace panel, with error dots, cumulative averages, 280-char prompt cap, and security headers ([screenshot](docs/demo/console.png)) |
+| AWS hosting stack | Hardened CloudFormation stack (private S3 + CloudFront OAC, API Gateway, Lambda in-process, SSM Standard `SecureString`, DynamoDB TTL quota guard, 7-day CloudWatch logs) in [infra/](infra/README.md) |
+| Eval suite | 16 tightened merchant questions (including negative assertions and currency/sum checks): [16/16 pass](evals/report.md) |
+| Test suite | 60 hermetic unit tests (mocked HTTP, concurrency, auth rotation, ID validation, PII redaction, quota guard), plus live and protocol-level smoke scripts |
 
 ## Quickstart (about 10 minutes)
 
@@ -130,12 +132,10 @@ Design decisions worth reading: [docs/01-ARCHITECTURE.md](docs/01-ARCHITECTURE.m
 
 ## Quality signals
 
-- 48 unit tests, fully hermetic (no network), covering token refresh races, retry policy,
-  pagination, search relevance, and error mapping.
-- 16 eval cases scored against the live agent on Bedrock: expected tools used, expected
-  facts in the answer. Current run: 16/16 ([report](evals/report.md)).
-- Protocol smoke: a real MCP client initializes a session over stdio, lists the six tools,
-  and calls them against the live org.
+- 60 unit tests, fully hermetic (no network), covering token refresh races and 401 rotation dedup, `asyncio.Lock` + `Semaphore(1)` pacing, retry policy, pagination fallback, ID path-injection guards, currency mapping, deterministic totals, PII redaction, and quota caps.
+- 16 tightened eval cases scored against the live agent on Bedrock: expected tools used, grounded facts (`must_mention` / `must_mention_any`), and negative checks (`must_not_mention` for refusals and `$` guesses). Current run: 16/16 ([report](evals/report.md)).
+- What broke and how every failure was fixed: [docs/06-WHAT-BROKE.md](docs/06-WHAT-BROKE.md).
+- Protocol smoke: a real MCP client initializes a session over stdio, lists the six tools, and calls them against the live org.
 
 ## What the agent can and cannot do
 

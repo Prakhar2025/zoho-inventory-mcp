@@ -90,9 +90,9 @@ Acceptance: a fresh clone walkthrough succeeds following only the README.
 
 Goal: show what production looks like, beyond the local stdio server.
 
-- [ ] CloudFormation template: Lambda (zip, no Docker), Function URL, Secrets Manager, CloudWatch
-- [ ] Remote (streamable HTTP) MCP endpoint works from an MCP client
-- [ ] Teardown script; document costs (should be pennies on free tier)
+- [x] CloudFormation template: private S3 + CloudFront OAC, API Gateway REST, Lambda in-process (zip, no Docker), SSM SecureString, DynamoDB quota guard, 7-day CloudWatch retention
+- [x] Hosted console and API verified live (`https://d226yswxzvpqki.cloudfront.net`)
+- [x] Teardown script removes stack, buckets, and SSM parameter
 
 Acceptance: an MCP client config pointing at the Function URL lists and calls tools.
 
@@ -125,7 +125,7 @@ Acceptance: form submitted with a working, accessible link.
 | P3 | done | protocol smoke over stdio: 6 read-only tools exposed and called |
 | P4 | done | live demo on Bedrock (Nova 2 Lite); transcript committed |
 | P5 | done | 16/16 eval cases pass; report committed |
-| P6 | docs done | README, CAPABILITIES, video script committed; user records the video |
-| P7 | not started | optional |
-| P8 | not started | |
-| P9 | done | console live on port 8630; search resilience fix verified live |
+| P6 | done | README, CAPABILITIES, what-broke log, video script, and demo video shipped |
+| P7 | done | Hardened AWS stack live at `https://d226yswxzvpqki.cloudfront.net` (SSM SecureString, OAC, DynamoDB quota, in-process mode) |
+| P8 | done | Public repo pushed (`Prakhar2025/zoho-inventory-mcp`) |
+| P9 | done | Console verified locally and live; 60 unit tests and 16/16 tightened evals passing |

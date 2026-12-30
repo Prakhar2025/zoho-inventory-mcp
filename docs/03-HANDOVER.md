@@ -47,21 +47,15 @@ someone who was not here when it started.
 | P2 | done | see roadmap and Verified facts |
 | P3 | done | protocol smoke over stdio passed |
 | P4 | done | demo agent live, transcript in agent/transcript.md |
-| P5 | done | evals 16/16 pass, report in evals/report.md |
-| P6 to P8 | not started | see roadmap |
+| P5 | done | evals 16/16 pass (tightened with negative and currency/sum checks), report in evals/report.md |
+| P6 | done | README, CAPABILITIES, what-broke log (docs/06-WHAT-BROKE.md), demo video shipped |
+| P7 | done | Hardened AWS stack live at https://d226yswxzvpqki.cloudfront.net |
+| P8 | done | Public GitHub repo pushed (Prakhar2025/zoho-inventory-mcp) |
+| P9 | done | Console live locally and on AWS (in-process mode), 60 unit tests passing |
 
 ## Immediate next action
 
-Phase P6 (mostly agent action): final docs and demo video.
-
-1. Rewrite README.md: merchant story up top, 10-minute quickstart, architecture summary,
-   eval badge numbers (16/16), and the demo video link placeholder.
-2. Write docs/CAPABILITIES.md: what the agent can and cannot do (the assignment's
-   required short document).
-3. Write the demo video script; the USER records the 2 to 3 minute video and the link
-   goes at the top of the README.
-4. P7 (optional, needs user go-ahead: deploys into their AWS account) and P8 submission
-   (user flips the repo to public and fills the form) follow.
+All phases (P0 through P9) are deployed and verified. Record the 3-minute Chef Pixel walkthrough video using `docs/05-DEMO-VIDEO-SCRIPT.md` and `docs/06-WHAT-BROKE.md`. When you no longer need the hosted URL, run `.venv/Scripts/python infra/teardown.py --yes` to delete the stack, buckets, and SSM parameter cleanly.
 
 ## Verified facts (fill in as phases complete; trust nothing not written here)
 
@@ -92,9 +86,18 @@ Phase P6 (mostly agent action): final docs and demo video.
   subscription; Anthropic models are blocked on this account by INVALID_PAYMENT_INSTRUMENT)
 - Get primitives accept friendly identifiers: sales orders by id, SO number, or merchant
   reference; items by id or SKU (search fallback after a 404, unit tested)
-- Eval suite: `.venv/Scripts/python evals/run_evals.py`; 16/16 cases passed on 2026-10-02;
+- Eval suite: `.venv/Scripts/python evals/run_evals.py`; 16/16 tightened cases passed on
+  2026-12-30 (negative refusal checks, INR currency checks, deterministic Rs. 24,977 sum);
   report committed at evals/report.md
 - Actual model id used for the Bedrock demo agent: global.amazon.nova-2-lite-v1:0
+- Zoho sales orders return `currency_code` (list and detail) and `currency_symbol` (detail),
+  never `currency`
+- Hosted AWS console live at `https://d226yswxzvpqki.cloudfront.net` (private S3 + CloudFront
+  OAC, API Gateway REST, Lambda `console.handler.handler` in `inprocess` mode, SSM Standard
+  SecureString `/zohomcp/dev/zoho`, DynamoDB TTL quota table `zohomcp-dev-quota`,
+  `ReservedConcurrentExecutions: 2`, CloudWatch 7-day retention)
+- Cached Lambda bundle (`infra/.aws-lambda-build/bundle.zip`) ships `mcp 1.10.1` without
+  `mcp.server.mcpserver`; `inprocess` mode avoids importing `mcp 2.x` in Lambda
 
 ## Pitfalls learned so far
 

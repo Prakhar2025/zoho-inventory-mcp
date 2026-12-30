@@ -28,6 +28,8 @@ cases:
     question: "Do we stock jaipur bedsheets?"
     expected_tools: [inventory_search_items]
     must_mention: ["Jaipur"]
+    must_mention_any: ["LK-BED-001", "1,899", "1899"]
+    must_not_mention: ["don't have", "do not have", "don't stock"]
 
   - id: item_search_by_sku
     question: "Look up item LK-RUG-005 for me."
@@ -73,6 +75,8 @@ cases:
     question: "Look up order SO-00005: who placed it, and what are its status and total?"
     expected_tools: [orders_get_sales_order]
     must_mention: ["Vikram", "confirmed"]
+    must_mention_any: ["1,347", "1347"]
+    must_not_mention: ["$"]
 
   - id: negative_customer_query
     question: "Show me all orders from Ramesh Dubey."
@@ -82,7 +86,8 @@ cases:
   - id: confirmed_order_value
     question: "What is the total value of all confirmed orders together?"
     expected_tools: [orders_list_sales_orders]
-    must_mention: []
+    must_mention_any: ["24,977", "24977"]
+    must_not_mention: ["$"]
 
   - id: items_within_customer_orders
     question: "Which LoomKart items appear in Vikram Singh's orders?"
