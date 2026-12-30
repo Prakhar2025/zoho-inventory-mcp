@@ -1,30 +1,31 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  "Zoho Inventory MCP console hosting: static console on S3, FastAPI backend via
-  Mangum on Lambda behind API Gateway and CloudFront. Uses the antares-dev
-  pattern proven live on this account (public-read S3 origin, REST API proxy,
-  manual API Gateway restage; anonymous Lambda function URLs are blocked on
-  this account, so no function URLs)."
+  "Hardened Zoho Inventory MCP console stack: private S3 static origin with
+  CloudFront OAC, API Gateway REST proxy, Python 3.12 Lambda running the six
+  read-only tools in-process (no stdio subprocess), SSM SecureString secrets
+  (never in env vars or CloudFormation state), DynamoDB atomic daily/IP quota
+  guard with TTL, and 7-day CloudWatch log retention."
 
 Parameters:
   DeployBucketName:
     Type: String
   ZipObjectKey:
     Type: String
-  ZohoClientId:
+  SsmParamName:
     Type: String
-    NoEcho: true
-  ZohoClientSecret:
-    Type: String
-    NoEcho: true
-  ZohoRefreshToken:
-    Type: String
-    NoEcho: true
-  ZohoOrgId:
-    Type: String
+    Default: /zohomcp/dev/zoho
   BedrockModelId:
     Type: String
     Default: global.amazon.nova-2-lite-v1:0
+  QuotaIpSalt:
+    Type: String
+    NoEcho: true
+  MaxDailyRequests:
+    Type: String
+    Default: "40"
+  MaxIpHourlyRequests:
+    Type: String
+    Default: "10"
   ApiOriginDomain:
     Type: String
 
@@ -33,11 +34,25 @@ Resources:
     Type: AWS::S3::Bucket
     Properties:
       BucketName: !Sub "zohomcp-dev-console-${AWS::AccountId}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         IgnorePublicAcls: true
-        BlockPublicPolicy: false
-        RestrictPublicBuckets: false
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+
+  ConsoleOac:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: zohomcp-dev-console-oac
+        Description: Restrict S3 console bucket reads to CloudFront only
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
 
   ConsoleBucketPolicy:
     Type: AWS::S3::BucketPolicy
@@ -46,11 +61,38 @@ Resources:
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
-          - Sid: PublicReadConsoleObjects
+          - Sid: AllowCloudFrontOacReadOnly
             Effect: Allow
-            Principal: "*"
+            Principal:
+              Service: cloudfront.amazonaws.com
             Action: s3:GetObject
             Resource: !Sub "${ConsoleBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
+
+  QuotaTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: zohomcp-dev-quota
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  BackendLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/zohomcp-dev-backend
+      RetentionInDays: 7
 
   BackendRole:
     Type: AWS::IAM::Role
@@ -64,46 +106,65 @@ Resources:
               Service: lambda.amazonaws.com
             Action: sts:AssumeRole
       Policies:
-        - PolicyName: backend-minimal
+        - PolicyName: backend-least-privilege
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - Effect: Allow
+              - Sid: CloudWatchLogs
+                Effect: Allow
                 Action:
-                  - logs:CreateLogGroup
                   - logs:CreateLogStream
                   - logs:PutLogEvents
-                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/zohomcp-dev-backend:*"
-              - Effect: Allow
+                Resource: !Sub "${BackendLogGroup.Arn}:*"
+              - Sid: ReadZohoSsmSecret
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmParamName}"
+              - Sid: AtomicQuotaCounters
+                Effect: Allow
+                Action:
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt QuotaTable.Arn
+              - Sid: InvokeNovaLiteOnly
+                Effect: Allow
                 Action:
                   - bedrock:InvokeModel
                   - bedrock:InvokeModelWithResponseStream
                 Resource:
-                  - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/amazon/nova-*"
-                  - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*"
+                  - "arn:aws:bedrock:*::foundation-model/amazon.nova-*"
+                  - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.amazon.nova-2-lite-v1:0"
 
   BackendFunction:
     Type: AWS::Lambda::Function
+    DependsOn: BackendLogGroup
     Properties:
       FunctionName: zohomcp-dev-backend
       Runtime: python3.12
       Architectures: [x86_64]
       MemorySize: 512
       Timeout: 25
-      Handler: handler.handler
+      ReservedConcurrentExecutions: 2
+      Handler: console.handler.handler
       Role: !GetAtt BackendRole.Arn
       Code:
         S3Bucket: !Ref DeployBucketName
         S3Key: !Ref ZipObjectKey
       Environment:
         Variables:
-          ZOHO_CLIENT_ID: !Ref ZohoClientId
-          ZOHO_CLIENT_SECRET: !Ref ZohoClientSecret
-          ZOHO_REFRESH_TOKEN: !Ref ZohoRefreshToken
-          ZOHO_ORG_ID: !Ref ZohoOrgId
+          ZOHO_TOOL_MODE: "inprocess"
           ZOHO_DC: "in"
+          SSM_PARAM_NAME: !Ref SsmParamName
+          QUOTA_TABLE_NAME: !Ref QuotaTable
+          QUOTA_IP_SALT: !Ref QuotaIpSalt
+          MAX_DAILY_REQUESTS: !Ref MaxDailyRequests
+          MAX_IP_HOURLY_REQUESTS: !Ref MaxIpHourlyRequests
+          MAX_MESSAGE_CHARS: "280"
           BEDROCK_MODEL_ID: !Ref BedrockModelId
+          BEDROCK_MAX_TOKENS: "450"
           AUDIT_LOG_PATH: /tmp/audit.jsonl
+          AUDIT_REDACT_PII: "true"
+          AUDIT_TO_STDOUT: "true"
           LOG_LEVEL: INFO
 
   RestApi:
@@ -189,13 +250,14 @@ Resources:
     Type: AWS::CloudFront::Distribution
     Properties:
       DistributionConfig:
-        Comment: Zoho Inventory MCP console
+        Comment: Zoho Inventory MCP console (hardened)
         Enabled: true
         HttpVersion: http2
         DefaultRootObject: index.html
         Origins:
           - Id: site-origin
             DomainName: !GetAtt ConsoleBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt ConsoleOac.Id
             S3OriginConfig:
               OriginAccessIdentity: ""
           - Id: api-origin
@@ -233,3 +295,5 @@ Outputs:
     Value: !Ref Distribution
   ConsoleBucketName:
     Value: !Ref ConsoleBucket
+  QuotaTableName:
+    Value: !Ref QuotaTable

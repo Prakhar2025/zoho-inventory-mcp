@@ -8,6 +8,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from console.events import map_stream_event, sse_frame
+from console.quota import QuotaGuard
 
 
 def test_sse_frame_shape():
@@ -78,3 +79,45 @@ def test_result_without_metrics_still_emits_done():
     assert done["tools"] == []
     assert done["stats"]["tool_calls"] == 0
     assert done["stats"]["avg_tool_ms"] is None
+
+
+class _FakeConditionalError(Exception):
+    def __init__(self) -> None:
+        super().__init__("limit")
+        self.response = {"Error": {"Code": "ConditionalCheckFailedException", "Message": "limit"}}
+
+
+class FakeTable:
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+
+    def update_item(self, Key, ExpressionAttributeValues, **_kwargs):
+        pk = Key["pk"]
+        lim = ExpressionAttributeValues[":lim"]
+        current = self.counts.get(pk, 0)
+        if current >= lim:
+            raise _FakeConditionalError()
+        self.counts[pk] = current + 1
+        return {"Attributes": {"count": self.counts[pk]}}
+
+
+def test_quota_guard_enforces_ip_and_daily_limits():
+    table = FakeTable()
+    guard = QuotaGuard("test-table", daily_limit=3, ip_hourly_limit=2, salt="s", table=table)
+
+    assert guard.check_and_consume("1.2.3.4").allowed is True
+    assert guard.check_and_consume("1.2.3.4").allowed is True
+    ip_blocked = guard.check_and_consume("1.2.3.4")
+    assert ip_blocked.allowed is False
+    assert "hourly" in ip_blocked.reason
+
+    assert guard.check_and_consume("5.6.7.8").allowed is True
+    day_blocked = guard.check_and_consume("9.9.9.9")
+    assert day_blocked.allowed is False
+    assert "daily" in day_blocked.reason
+    # Ensure raw IP is never stored as a DynamoDB key.
+    assert not any("1.2.3.4" in k or "5.6.7.8" in k for k in table.counts)
+
+
+def test_quota_guard_is_noop_when_table_unset():
+    assert QuotaGuard("").check_and_consume("1.2.3.4").allowed is True

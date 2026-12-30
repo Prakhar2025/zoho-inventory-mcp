@@ -1,15 +1,22 @@
-"""Deploy (or update) the console hosting stack and verify it live.
+"""Deploy (or update) the hardened console hosting stack and verify it live.
 
     .venv/Scripts/python infra/deploy.py
 
-Reads Zoho credentials from the repo's .env, builds the Lambda bundle, uploads
-code and console static, creates/updates the zohomcp-dev stack, then verifies
-the public URL end to end (index + /api/health).
+Security posture:
+  - Reads Zoho credentials from local .env and writes them directly into an
+    SSM Parameter Store SecureString (Standard tier, $0/month). Secrets never
+    appear in CloudFormation parameters, template files, or Lambda env vars.
+  - Deploy bucket is kept private with public access blocked and AES256 SSE.
+  - Console S3 bucket is private behind CloudFront Origin Access Control (OAC).
+  - DynamoDB atomic quota caps daily total and per-hashed-IP hourly calls.
+  - Lambda ReservedConcurrentExecutions=2 and CloudWatch RetentionInDays=7.
 """
 
 from __future__ import annotations
 
 import json
+import secrets
+import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -20,6 +27,8 @@ INFRA_DIR = Path(__file__).resolve().parent
 REPO_ROOT = INFRA_DIR.parent
 STACK = "zohomcp-dev"
 REGION = "us-east-1"
+SSM_PARAM_NAME = "/zohomcp/dev/zoho"
+PLACEHOLDER_DOMAIN = "aws.amazon.com"
 
 STATIC_FILES = {
     "index.html": "text/html; charset=utf-8",
@@ -38,14 +47,44 @@ def load_env() -> dict[str, str]:
     return values
 
 
-def ensure_bucket(s3, name: str) -> None:
+def ensure_private_bucket(s3, name: str) -> None:
     try:
         s3.head_bucket(Bucket=name)
     except Exception:  # noqa: BLE001
-        print(f"creating bucket {name}")
+        print(f"creating private bucket {name}")
         s3.create_bucket(Bucket=name)
-        waiter = s3.get_waiter("bucket_exists")
-        waiter.wait(Bucket=name)
+        s3.get_waiter("bucket_exists").wait(Bucket=name)
+    s3.put_public_access_block(
+        Bucket=name,
+        PublicAccessBlockConfiguration={
+            "BlockPublicAcls": True,
+            "IgnorePublicAcls": True,
+            "BlockPublicPolicy": True,
+            "RestrictPublicBuckets": True,
+        },
+    )
+
+
+def upload_ssm_secrets(ssm, env: dict[str, str]) -> None:
+    """Store read-only Zoho credentials in SSM Standard SecureString ($0/mo)."""
+    payload = json.dumps(
+        {
+            "ZOHO_CLIENT_ID": env["ZOHO_CLIENT_ID"],
+            "ZOHO_CLIENT_SECRET": env["ZOHO_CLIENT_SECRET"],
+            "ZOHO_REFRESH_TOKEN": env["ZOHO_REFRESH_TOKEN"],
+            "ZOHO_ORG_ID": env["ZOHO_ORG_ID"],
+            "ZOHO_DC": env.get("ZOHO_DC", "in"),
+        }
+    )
+    ssm.put_parameter(
+        Name=SSM_PARAM_NAME,
+        Value=payload,
+        Type="SecureString",
+        Tier="Standard",
+        Overwrite=True,
+        Description="Read-only Zoho Inventory OAuth config for zohomcp-dev",
+    )
+    print(f"SSM SecureString updated: {SSM_PARAM_NAME} (values not logged)")
 
 
 def upload_static(s3, bucket: str) -> None:
@@ -58,30 +97,26 @@ def upload_static(s3, bucket: str) -> None:
             ContentType=content_type,
             CacheControl="no-cache",
         )
-    print("console static uploaded")
+    print("console static uploaded to private S3 bucket")
 
 
-def cfn_parameters(env: dict[str, str], zip_key: str, api_domain: str) -> list[dict]:
+def cfn_parameters(
+    account_id: str,
+    zip_key: str,
+    api_domain: str,
+    bedrock_model_id: str,
+    quota_ip_salt: str,
+) -> list[dict]:
     return [
-        {"ParameterKey": "DeployBucketName", "ParameterValue": f"zohomcp-dev-deploy-{env_account()}"},
+        {"ParameterKey": "DeployBucketName", "ParameterValue": f"zohomcp-dev-deploy-{account_id}"},
         {"ParameterKey": "ZipObjectKey", "ParameterValue": zip_key},
-        {"ParameterKey": "ZohoClientId", "ParameterValue": env["ZOHO_CLIENT_ID"]},
-        {"ParameterKey": "ZohoClientSecret", "ParameterValue": env["ZOHO_CLIENT_SECRET"]},
-        {"ParameterKey": "ZohoRefreshToken", "ParameterValue": env["ZOHO_REFRESH_TOKEN"]},
-        {"ParameterKey": "ZohoOrgId", "ParameterValue": env["ZOHO_ORG_ID"]},
-        {"ParameterKey": "BedrockModelId", "ParameterValue": env.get("BEDROCK_MODEL_ID", "global.amazon.nova-2-lite-v1:0")},
+        {"ParameterKey": "SsmParamName", "ParameterValue": SSM_PARAM_NAME},
+        {"ParameterKey": "BedrockModelId", "ParameterValue": bedrock_model_id},
+        {"ParameterKey": "QuotaIpSalt", "ParameterValue": quota_ip_salt},
+        {"ParameterKey": "MaxDailyRequests", "ParameterValue": "40"},
+        {"ParameterKey": "MaxIpHourlyRequests", "ParameterValue": "10"},
         {"ParameterKey": "ApiOriginDomain", "ParameterValue": api_domain},
     ]
-
-
-_account: str | None = None
-
-
-def env_account() -> str:
-    global _account
-    if _account is None:
-        _account = boto3.client("sts", region_name=REGION).get_caller_identity()["Account"]
-    return _account
 
 
 def _stack_status(cfn) -> str | None:
@@ -92,8 +127,6 @@ def _stack_status(cfn) -> str | None:
 
 
 def deploy_changeset(cfn, template_body: str, parameters: list[dict], *, created: bool) -> None:
-    """Deploy via a change set: the account's early-validation hook only runs
-    (and only passes) on change-set-based deploys, not direct CreateStack."""
     change_set_name = f"{STACK}-cs-{int(time.time())}"
     cfn.create_change_set(
         StackName=STACK,
@@ -115,56 +148,72 @@ def main() -> int:
         if not env.get(key):
             raise SystemExit(f"{key} missing in .env")
 
+    account_id = boto3.client("sts", region_name=REGION).get_caller_identity()["Account"]
     s3 = boto3.client("s3", region_name=REGION)
+    ssm = boto3.client("ssm", region_name=REGION)
     cfn = boto3.client("cloudformation", region_name=REGION)
 
-    zip_key = "lambda-bundle.zip"
+    upload_ssm_secrets(ssm, env)
 
-    sys_path = str(INFRA_DIR)
-    if sys_path not in __import__("sys").path:
-        __import__("sys").path.insert(0, sys_path)
+    zip_key = "lambda-bundle.zip"
+    if str(INFRA_DIR) not in sys.path:
+        sys.path.insert(0, str(INFRA_DIR))
     from build_lambda import build
 
     zip_path = build(fresh=False)
-    deploy_bucket = f"zohomcp-dev-deploy-{env_account()}"
-    ensure_bucket(s3, deploy_bucket)
-    s3.put_object(Bucket=deploy_bucket, Key=zip_key, Body=zip_path.read_bytes())
-    print("bundle uploaded")
+    deploy_bucket = f"zohomcp-dev-deploy-{account_id}"
+    ensure_private_bucket(s3, deploy_bucket)
+    s3.put_object(
+        Bucket=deploy_bucket,
+        Key=zip_key,
+        Body=zip_path.read_bytes(),
+        ServerSideEncryption="AES256",
+    )
+    print(f"bundle uploaded ({zip_path.stat().st_size / 1e6:.2f} MB) to private deploy bucket")
 
-    # The account's early-validation hook does DNS existence checks on custom
-    # origins, so phase 1 creates the stack against a known-resolvable stand-in
-    # domain and phase 2 repoints it at the stack's own API Gateway domain.
-    placeholder_domain = "gmbvgf4mwj.execute-api.us-east-1.amazonaws.com"
+    bedrock_model_id = env.get("BEDROCK_MODEL_ID") or "global.amazon.nova-2-lite-v1:0"
+    quota_ip_salt = secrets.token_hex(16)
     template_body = (INFRA_DIR / "template.yaml").read_text(encoding="utf-8")
-    parameters = cfn_parameters(env, zip_key, placeholder_domain)
+
+    # Early-validation hook requires resolvable custom origin domains at creation.
     stack_exists = _stack_status(cfn) is not None
-    if stack_exists:
-        print("stack exists; phase 2 update follows")
-    else:
-        deploy_changeset(cfn, template_body, parameters, created=True)
+    if not stack_exists:
+        print(f"phase 1: creating stack {STACK} ...")
+        params = cfn_parameters(account_id, zip_key, PLACEHOLDER_DOMAIN, bedrock_model_id, quota_ip_salt)
+        deploy_changeset(cfn, template_body, params, created=True)
         cfn.get_waiter("stack_create_complete").wait(StackName=STACK)
         print("stack created")
+    else:
+        print("stack exists; proceeding to phase 2 update")
 
     outputs = {
         o["OutputKey"]: o["OutputValue"]
         for o in cfn.describe_stacks(StackName=STACK)["Stacks"][0]["Outputs"]
     }
-
     api_domain = outputs["ApiBaseUrl"].split("https://")[1].split("/")[0]
-    if api_domain != placeholder_domain:
-        print(f"phase 2: repointing origin at {api_domain} ...")
-        parameters = cfn_parameters(env, zip_key, api_domain)
-        deploy_changeset(cfn, template_body, parameters, created=False)
-        cfn.get_waiter("stack_update_complete").wait(StackName=STACK)
-        outputs = {
-            o["OutputKey"]: o["OutputValue"]
-            for o in cfn.describe_stacks(StackName=STACK)["Stacks"][0]["Outputs"]
-        }
+
+    print(f"phase 2: repointing CloudFront /api/* origin at {api_domain} ...")
+    params = cfn_parameters(account_id, zip_key, api_domain, bedrock_model_id, quota_ip_salt)
+    deploy_changeset(cfn, template_body, params, created=False)
+    cfn.get_waiter("stack_update_complete").wait(StackName=STACK)
+    outputs = {
+        o["OutputKey"]: o["OutputValue"]
+        for o in cfn.describe_stacks(StackName=STACK)["Stacks"][0]["Outputs"]
+    }
+
+    # Ensure Lambda picks up updated zip bytes when the key name is reused.
+    lam = boto3.client("lambda", region_name=REGION)
+    lam.update_function_code(
+        FunctionName="zohomcp-dev-backend",
+        S3Bucket=deploy_bucket,
+        S3Key=zip_key,
+    )
+    lam.get_waiter("function_updated").wait(FunctionName="zohomcp-dev-backend")
+    print("lambda code updated")
+
     console_bucket = outputs["ConsoleBucketName"]
-    ensure_bucket(s3, console_bucket)
     upload_static(s3, console_bucket)
 
-    # Raw ApiGateway resources are not redeployed by stack updates: restage.
     rest_api_id = api_domain.split(".")[0]
     apigw = boto3.client("apigateway", region_name=REGION)
     apigw.create_deployment(restApiId=rest_api_id, stageName="dev")
@@ -180,17 +229,17 @@ def main() -> int:
     )
 
     public_url = outputs["PublicUrl"]
-    for attempt in range(10):
+    for attempt in range(12):
         try:
             with urllib.request.urlopen(f"{public_url}/api/health", timeout=20) as resp:
                 health = json.loads(resp.read().decode())
             print(f"health: {health}")
             break
         except Exception as exc:  # noqa: BLE001
-            print(f"waiting for backend ({attempt + 1}/10): {exc}")
+            print(f"waiting for backend ({attempt + 1}/12): {exc}")
             time.sleep(10)
     else:
-        print("health check did not pass yet; check CloudWatch logs for zohomcp-dev-backend")
+        print("health check did not pass yet; check CloudWatch logs for /aws/lambda/zohomcp-dev-backend")
         return 1
 
     print(f"\nLIVE: {public_url}")

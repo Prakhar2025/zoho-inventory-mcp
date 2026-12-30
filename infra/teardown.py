@@ -1,4 +1,4 @@
-"""Delete the hosting stack and every bucket it created. Confirmation required.
+"""Delete the hosting stack, buckets, and SSM secret. Confirmation required.
 
     .venv/Scripts/python infra/teardown.py --yes
 """
@@ -11,8 +11,7 @@ import boto3
 
 REGION = "us-east-1"
 STACK = "zohomcp-dev"
-ACCOUNT = boto3.client("sts", region_name=REGION).get_caller_identity()["Account"]
-OWNED_BUCKETS = [f"zohomcp-dev-console-{ACCOUNT}", f"zohomcp-dev-deploy-{ACCOUNT}"]
+SSM_PARAM_NAME = "/zohomcp/dev/zoho"
 
 
 def empty_bucket(s3, bucket: str) -> None:
@@ -24,7 +23,9 @@ def empty_bucket(s3, bucket: str) -> None:
             for o in page.get(section, [])
         ]
         for chunk_start in range(0, len(objects), 1000):
-            s3.delete_objects(Bucket=bucket, Delete={"Objects": objects[chunk_start : chunk_start + 1000]})
+            s3.delete_objects(
+                Bucket=bucket, Delete={"Objects": objects[chunk_start : chunk_start + 1000]}
+            )
 
 
 def main() -> int:
@@ -32,10 +33,21 @@ def main() -> int:
     parser.add_argument("--yes", action="store_true", help="skip confirmation")
     args = parser.parse_args()
     if not args.yes:
-        raise SystemExit("This deletes the stack and all buckets. Re-run with --yes to confirm.")
+        raise SystemExit("This deletes the stack, buckets, and SSM parameter. Re-run with --yes to confirm.")
+
+    account = boto3.client("sts", region_name=REGION).get_caller_identity()["Account"]
+    owned_buckets = [f"zohomcp-dev-console-{account}", f"zohomcp-dev-deploy-{account}"]
 
     cfn = boto3.client("cloudformation", region_name=REGION)
     s3 = boto3.client("s3", region_name=REGION)
+    ssm = boto3.client("ssm", region_name=REGION)
+
+    # Empty the console bucket first so CloudFormation can delete it cleanly.
+    try:
+        s3.head_bucket(Bucket=owned_buckets[0])
+        empty_bucket(s3, owned_buckets[0])
+    except Exception:  # noqa: BLE001
+        print(f"console bucket {owned_buckets[0]} not present before delete")
 
     try:
         cfn.delete_stack(StackName=STACK)
@@ -47,7 +59,7 @@ def main() -> int:
         else:
             raise
 
-    for bucket in OWNED_BUCKETS:
+    for bucket in owned_buckets:
         try:
             s3.head_bucket(Bucket=bucket)
             empty_bucket(s3, bucket)
@@ -55,6 +67,12 @@ def main() -> int:
             print(f"deleted bucket {bucket}")
         except Exception:  # noqa: BLE001
             print(f"bucket {bucket} already gone")
+
+    try:
+        ssm.delete_parameter(Name=SSM_PARAM_NAME)
+        print(f"deleted SSM parameter {SSM_PARAM_NAME}")
+    except ssm.exceptions.ParameterNotFound:
+        print(f"SSM parameter {SSM_PARAM_NAME} already gone")
 
     print("teardown complete")
     return 0

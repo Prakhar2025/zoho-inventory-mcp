@@ -94,6 +94,8 @@ def _usage_pair(metrics: Any) -> tuple[int, int]:
             if isinstance(usage, dict) and (usage.get("inputTokens") or usage.get("outputTokens")):
                 return int(usage.get("inputTokens") or 0), int(usage.get("outputTokens") or 0)
     usage = getattr(metrics, "accumulated_usage", None)
+    if isinstance(usage, dict):
+        return int(usage.get("inputTokens") or 0), int(usage.get("outputTokens") or 0)
     return (
         int(getattr(usage, "inputTokens", 0) or 0),
         int(getattr(usage, "outputTokens", 0) or 0),

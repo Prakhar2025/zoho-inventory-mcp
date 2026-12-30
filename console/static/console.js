@@ -8,7 +8,7 @@ const inputEl = $("input");
 const sendEl = $("send");
 
 let busy = false;
-let stats = { questions: 0, calls: 0, tokensIn: 0, tokensOut: 0 };
+let stats = { questions: 0, calls: 0, totalMs: 0, tokensIn: 0, tokensOut: 0 };
 const toolRows = new Map(); // name -> {root, dot, meta, args, calls, ms, errors}
 
 /* ---------- boot ---------- */
@@ -68,11 +68,12 @@ async function ask(question) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ message: question }),
     });
-    if (!resp.ok || !resp.body) throw new Error(`backend returned ${resp.status}`);
+    if (!resp.body) throw new Error(`backend returned ${resp.status}`);
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    let sawEvent = false;
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -82,10 +83,12 @@ async function ask(question) {
         const frame = buffer.slice(0, sep);
         buffer = buffer.slice(sep + 2);
         if (frame.startsWith("data: ")) {
+          sawEvent = true;
           handleEvent(JSON.parse(frame.slice(6)), agentMsg);
         }
       }
     }
+    if (!resp.ok && !sawEvent) throw new Error(`backend returned ${resp.status}`);
   } catch (err) {
     appendError(agentMsg, "ConnectionError", String(err));
   } finally {
@@ -116,13 +119,17 @@ function handleEvent(ev, agentMsg) {
       agentMsg.dataset.raw = ev.answer;
       renderAnswer(textEl, ev.answer);
       for (const tool of ev.tools) {
-        upsertToolRow(tool.name, null, "ok", tool);
+        const rowState = tool.errors > 0 ? "err" : "ok";
+        upsertToolRow(tool.name, null, rowState, tool);
       }
       stats.questions += 1;
       stats.calls += ev.stats.tool_calls;
+      if (ev.stats.avg_tool_ms != null && ev.stats.tool_calls > 0) {
+        stats.totalMs += ev.stats.avg_tool_ms * ev.stats.tool_calls;
+      }
       stats.tokensIn += ev.stats.tokens_in;
       stats.tokensOut += ev.stats.tokens_out;
-      renderStats(ev.stats.avg_tool_ms);
+      renderStats();
       scrollBottom();
       break;
     }
@@ -234,8 +241,9 @@ function upsertToolRow(name, args, state, aggregate) {
     row.calls += aggregate.calls;
     row.ms += aggregate.duration_ms;
     row.errors += aggregate.errors;
-    row.dot.className = "dot dot-ok";
-    row.meta.textContent = `${row.calls} call${row.calls === 1 ? "" : "s"} · ${fmtMs(row.ms)}`;
+    row.dot.className = row.errors > 0 ? "dot dot-err" : "dot dot-ok";
+    const errSuffix = row.errors > 0 ? ` · ${row.errors} err` : "";
+    row.meta.textContent = `${row.calls} call${row.calls === 1 ? "" : "s"} · ${fmtMs(row.ms)}${errSuffix}`;
   }
   $("tool-count").textContent = `${countTotalCalls()} calls`;
 }
@@ -257,11 +265,11 @@ function fmtMs(ms) {
 
 /* ---------- stats ---------- */
 
-function renderStats(avgToolMs) {
+function renderStats() {
   $("stat-questions").textContent = stats.questions;
   $("stat-calls").textContent = stats.calls;
   $("stat-tokens").textContent = `${stats.tokensIn} / ${stats.tokensOut}`;
-  if (avgToolMs != null) $("stat-avg").textContent = fmtMs(avgToolMs);
+  if (stats.calls > 0) $("stat-avg").textContent = fmtMs(stats.totalMs / stats.calls);
 }
 
 function scrollBottom() {
