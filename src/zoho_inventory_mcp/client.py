@@ -10,6 +10,7 @@ import logging
 import re
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -28,6 +29,31 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PER_PAGE = 25
 MAX_PER_PAGE = 200
+MAX_FALLBACK_PAGES = 5
+FALLBACK_MATCH_LIMIT = 50
+ALLOWED_ORDER_STATUSES = frozenset(
+    {
+        "draft",
+        "confirmed",
+        "fulfilled",
+        "void",
+        "open",
+        "overdue",
+        "partially_shipped",
+        "shipped",
+        "invoiced",
+        "closed",
+    }
+)
+_UNSAFE_ID_RE = re.compile(r"[\s/\\?#\x00-\x1f\x7f]")
+
+
+def _validate_and_encode_id(raw_id: str, kind: str) -> str:
+    """Reject empty or path-injection identifiers before URL path interpolation."""
+    clean = raw_id.strip()
+    if not clean or clean in {".", ".."} or ".." in clean or _UNSAFE_ID_RE.search(clean):
+        raise ValidationError(f"invalid {kind} identifier")
+    return quote(clean, safe="")
 
 
 @dataclass(frozen=True)
@@ -86,11 +112,12 @@ class ZohoInventoryClient:
         Merchants and agents naturally say "LK-RUG-005", not Zoho's internal
         item id, so a failed id lookup resolves the value as a SKU via search.
         """
+        encoded = _validate_and_encode_id(item_id, "item")
         try:
-            payload = await self._request("GET", f"/items/{item_id}")
+            payload = await self._request("GET", f"/items/{encoded}")
             return Item.model_validate(payload["item"])
         except NotFoundError:
-            matches = await self.search_items(item_id, limit=5)
+            matches = await self.search_items(item_id, limit=FALLBACK_MATCH_LIMIT)
             for item in matches:
                 if item.sku and item.sku.casefold() == item_id.strip().casefold():
                     return item
@@ -102,9 +129,8 @@ class ZohoInventoryClient:
         The query goes to Zoho as `search_text` first. Local matching is
         token-based with plural and prefix tolerance ("jaipur bedsheets" finds
         "Jaipur Block Print Bedsheet"). When the server-side search returns
-        nothing (it matches whole phrases strictly), the catalog is scanned
-        locally instead, which keeps natural-language queries working at the
-        cost of one extra list call.
+        nothing (it matches whole phrases strictly), up to MAX_FALLBACK_PAGES
+        of the catalog are scanned locally instead.
         """
         if not query.strip():
             return []
@@ -113,9 +139,22 @@ class ZohoInventoryClient:
         )
         matches = self._filter_items(payload.get("items", []), query)
         if not matches:
-            payload = await self._request("GET", "/items", params={"per_page": MAX_PER_PAGE})
-            matches = self._filter_items(payload.get("items", []), query)
+            matches = await self._scan_items_fallback(query, limit=max(limit, 1))
         return matches[: max(limit, 1)]
+
+    async def _scan_items_fallback(self, query: str, *, limit: int) -> list[Item]:
+        matches: list[Item] = []
+        for page in range(1, MAX_FALLBACK_PAGES + 1):
+            payload = await self._request("GET", "/items", params={"page": page, "per_page": MAX_PER_PAGE})
+            raw = payload.get("items", [])
+            matches.extend(self._filter_items(raw, query))
+            if len(matches) >= limit:
+                break
+            context = payload.get("page_context") or {}
+            has_more = bool(context.get("has_more_page", len(raw) >= MAX_PER_PAGE))
+            if not has_more:
+                break
+        return matches
 
     def _filter_items(self, raw_items: list[Any], query: str) -> list[Item]:
         return [
@@ -135,8 +174,12 @@ class ZohoInventoryClient:
     ) -> Page[SalesOrder]:
         """List sales orders, optionally filtered by status (for example confirmed)."""
         params: dict[str, Any] = {"page": page, "per_page": _clamp_per_page(per_page)}
-        if status:
-            params["status"] = status
+        if status is not None and status.strip():
+            clean_status = status.strip().casefold()
+            if clean_status not in ALLOWED_ORDER_STATUSES:
+                allowed = ", ".join(sorted(ALLOWED_ORDER_STATUSES))
+                raise ValidationError(f"unsupported status '{status}'; allowed values: {allowed}")
+            params["status"] = clean_status
         payload = await self._request("GET", "/salesorders", params=params)
         records = [SalesOrder.model_validate(raw) for raw in payload.get("salesorders", [])]
         return _build_page(records, page, per_page, payload)
@@ -149,11 +192,12 @@ class ZohoInventoryClient:
         (LK-SO-018-20260914) through search, so callers never need to know
         Zoho's internal id scheme.
         """
+        encoded = _validate_and_encode_id(salesorder_id, "sales order")
         try:
-            payload = await self._request("GET", f"/salesorders/{salesorder_id}")
+            payload = await self._request("GET", f"/salesorders/{encoded}")
             return SalesOrder.model_validate(payload["salesorder"])
         except NotFoundError:
-            matches = await self.search_sales_orders(salesorder_id, limit=5)
+            matches = await self.search_sales_orders(salesorder_id, limit=FALLBACK_MATCH_LIMIT)
             wanted = salesorder_id.strip().casefold()
             for order in matches:
                 identifiers = {order.salesorder_number or "", order.reference_number or ""}
@@ -165,9 +209,8 @@ class ZohoInventoryClient:
         """Search sales orders by keyword (customer name or order number).
 
         Uses the same strategy as item search: server `search_text` first,
-        token-based local filtering, and a local scan fallback when the server
-        finds nothing (order history is scanned one page deep, which covers
-        free-plan orgs comfortably).
+        token-based local filtering, and a paginated local scan fallback when
+        the server finds nothing.
         """
         if not query.strip():
             return []
@@ -176,9 +219,24 @@ class ZohoInventoryClient:
         )
         matches = self._filter_orders(payload.get("salesorders", []), query)
         if not matches:
-            payload = await self._request("GET", "/salesorders", params={"per_page": MAX_PER_PAGE})
-            matches = self._filter_orders(payload.get("salesorders", []), query)
+            matches = await self._scan_orders_fallback(query, limit=max(limit, 1))
         return matches[: max(limit, 1)]
+
+    async def _scan_orders_fallback(self, query: str, *, limit: int) -> list[SalesOrder]:
+        matches: list[SalesOrder] = []
+        for page in range(1, MAX_FALLBACK_PAGES + 1):
+            payload = await self._request(
+                "GET", "/salesorders", params={"page": page, "per_page": MAX_PER_PAGE}
+            )
+            raw = payload.get("salesorders", [])
+            matches.extend(self._filter_orders(raw, query))
+            if len(matches) >= limit:
+                break
+            context = payload.get("page_context") or {}
+            has_more = bool(context.get("has_more_page", len(raw) >= MAX_PER_PAGE))
+            if not has_more:
+                break
+        return matches
 
     def _filter_orders(self, raw_orders: list[Any], query: str) -> list[SalesOrder]:
         return [
@@ -201,32 +259,39 @@ class ZohoInventoryClient:
         *,
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Issue one API call with pacing, retries, and error mapping.
+        """Issue one API call with concurrency-1 pacing, retries, and error mapping.
 
-        429 and 5xx are retried with backoff. A 401 triggers exactly one forced
-        token refresh before failing with AuthError, so an hourly token
-        rollover never surfaces to the agent.
+        429, 5xx, and network errors are retried with 0-based exponential backoff.
+        A 401 triggers exactly one forced token refresh before failing with AuthError,
+        so an hourly token rollover never surfaces to the agent.
         """
         attempt = 0
         force_refresh = False
+        failed_token: str | None = None
         refreshed_once = False
         while True:
-            await self._limiter.acquire()
-            token = await self._tokens.get_access_token(force_refresh=force_refresh)
-            force_refresh = False
             try:
-                resp = await self._http.request(
-                    method,
-                    f"{self._api_base}{path}",
-                    params=params,
-                    headers={"Authorization": f"Zoho-oauthtoken {token}", "Organization-Id": self._org_id},
-                )
+                async with self._limiter.slot():
+                    token = await self._tokens.get_access_token(
+                        force_refresh=force_refresh, failed_token=failed_token
+                    )
+                    force_refresh = False
+                    failed_token = None
+                    resp = await self._http.request(
+                        method,
+                        f"{self._api_base}{path}",
+                        params=params,
+                        headers={
+                            "Authorization": f"Zoho-oauthtoken {token}",
+                            "Organization-Id": self._org_id,
+                        },
+                    )
             except httpx.HTTPError as exc:
                 if attempt >= self._limiter.max_retries:
                     raise UpstreamError(f"network error calling {path}: {exc}") from exc
                 logger.warning("network error on %s (attempt %d): %s", path, attempt + 1, exc)
-                attempt += 1
                 await self._limiter.backoff(attempt)
+                attempt += 1
                 continue
 
             if resp.status_code == 401:
@@ -234,6 +299,7 @@ class ZohoInventoryClient:
                     logger.info("got 401 on %s, forcing a token refresh and retrying once", path)
                     refreshed_once = True
                     force_refresh = True
+                    failed_token = token
                     continue
                 raise AuthError(_error_message(resp), code=401)
 

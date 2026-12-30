@@ -17,7 +17,9 @@ class FakeTokens:
     def __init__(self) -> None:
         self.calls: list[bool] = []
 
-    async def get_access_token(self, *, force_refresh: bool = False) -> str:
+    async def get_access_token(
+        self, *, force_refresh: bool = False, failed_token: str | None = None
+    ) -> str:
         self.calls.append(force_refresh)
         return "new-token" if force_refresh else "stale-token"
 

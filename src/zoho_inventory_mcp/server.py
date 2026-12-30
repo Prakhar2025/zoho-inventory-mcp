@@ -12,19 +12,16 @@ Run locally over stdio:
 from __future__ import annotations
 
 import logging
-import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
 from .audit import AuditLogger
-from .client import DEFAULT_PER_PAGE, MAX_PER_PAGE, Page, ZohoInventoryClient
+from .client import DEFAULT_PER_PAGE, ZohoInventoryClient
 from .config import Settings, get_settings
-from .errors import AuthError, RateLimitError, ZohoError
-from .models import Item, SalesOrder
+from .tools import ToolService, build_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -42,98 +39,13 @@ SERVER_INSTRUCTIONS = (
 )
 
 
-def build_runtime(settings: Settings) -> tuple[ZohoInventoryClient, AuditLogger]:
-    """Construct the HTTP stack and audit log from settings.
-
-    Raises AuthError if credentials are missing, so misconfiguration surfaces
-    at startup instead of on the first tool call.
-    """
-    if not settings.is_configured:
-        raise AuthError(
-            "connector is not configured: set ZOHO_CLIENT_ID, ZOHO_CLIENT_SECRET, "
-            "ZOHO_REFRESH_TOKEN, and ZOHO_ORG_ID in .env (see .env.example)"
-        )
-    http = httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=10.0))
-    from .auth import TokenManager
-
-    tokens = TokenManager(
-        http,
-        settings.accounts_base,
-        settings.zoho_client_id,
-        settings.zoho_client_secret,
-        settings.zoho_refresh_token,
-    )
-    from .rate_limiter import RateLimiter
-
-    limiter = RateLimiter(min_interval=settings.call_spacing_seconds)
-    client = ZohoInventoryClient(http, tokens, api_base=settings.api_base, org_id=settings.zoho_org_id, rate_limiter=limiter)
-    return client, AuditLogger(settings.audit_log_path)
-
-
-def _error_payload(exc: ZohoError) -> dict[str, Any]:
-    error: dict[str, Any] = {
-        "type": type(exc).__name__,
-        "message": exc.message,
-        "retryable": exc.retryable,
-    }
-    if isinstance(exc, RateLimitError) and exc.retry_after is not None:
-        error["retry_after_seconds"] = exc.retry_after
-    return {"error": error}
-
-
-def _item_view(item: Item) -> dict[str, Any]:
-    return item.model_dump(exclude_none=True)
-
-
-def _order_view(order: SalesOrder) -> dict[str, Any]:
-    return order.model_dump(exclude_none=True)
-
-
-def _items_page_view(result: Page[Item], *, page: int) -> dict[str, Any]:
-    return {
-        "summary": f"Page {page}: {len(result.records)} items" + (", more pages available" if result.has_more else ""),
-        "count": len(result.records),
-        "page": page,
-        "has_more": result.has_more,
-        "items": [_item_view(item) for item in result.records],
-    }
-
-
-def _orders_page_view(result: Page[SalesOrder], *, page: int) -> dict[str, Any]:
-    return {
-        "summary": f"Page {page}: {len(result.records)} sales orders"
-        + (", more pages available" if result.has_more else ""),
-        "count": len(result.records),
-        "page": page,
-        "has_more": result.has_more,
-        "sales_orders": [_order_view(order) for order in result.records],
-    }
-
-
 def register_tools(
     mcp: MCPServer,
     client: ZohoInventoryClient,
     audit: AuditLogger,
 ) -> dict[str, Callable[..., Awaitable[dict[str, Any]]]]:
     """Attach the six read-only tools to `mcp` and return them for testing."""
-
-    async def guarded(tool: str, params: dict[str, Any], operation: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
-        started = time.perf_counter()
-        try:
-            result = await operation()
-        except ZohoError as exc:
-            duration = (time.perf_counter() - started) * 1000
-            await audit.record(tool=tool, params=params, status="error", duration_ms=duration, error=exc.message)
-            return _error_payload(exc)
-        except Exception as exc:
-            # Broad by design: the agent must receive a structured payload, never a dropped call.
-            logger.exception("unexpected error in tool %s", tool)
-            duration = (time.perf_counter() - started) * 1000
-            await audit.record(tool=tool, params=params, status="error", duration_ms=duration, error=f"unexpected: {exc}")
-            return {"error": {"type": "UnexpectedError", "message": str(exc)[:200], "retryable": False}}
-        duration = (time.perf_counter() - started) * 1000
-        await audit.record(tool=tool, params=params, status="ok", duration_ms=duration)
-        return result
+    service = ToolService(client, audit)
 
     @mcp.tool(annotations=READ_ONLY)
     async def inventory_list_items(page: int = 1, per_page: int = DEFAULT_PER_PAGE) -> dict[str, Any]:
@@ -144,17 +56,7 @@ def register_tools(
         appear only when the org tracks inventory. Advance by passing page+1
         while has_more is true.
         """
-        clamped = min(max(per_page, 1), MAX_PER_PAGE)
-        safe_page = max(page, 1)
-        return await guarded(
-            "inventory_list_items",
-            {"page": safe_page, "per_page": clamped},
-            lambda: _list_items(client, safe_page, clamped),
-        )
-
-    async def _list_items(client_: ZohoInventoryClient, page: int, per_page: int) -> dict[str, Any]:
-        result = await client_.list_items(page=page, per_page=per_page)
-        return _items_page_view(result, page=page)
+        return await service.inventory_list_items(page=page, per_page=per_page)
 
     @mcp.tool(annotations=READ_ONLY)
     async def inventory_get_item(item_id: str) -> dict[str, Any]:
@@ -164,15 +66,7 @@ def register_tools(
         or the merchant-facing SKU (LK-BED-001) and needs the single product
         record.
         """
-        return await guarded(
-            "inventory_get_item",
-            {"item_id": item_id},
-            lambda: _get_item(client, item_id),
-        )
-
-    async def _get_item(client_: ZohoInventoryClient, item_id: str) -> dict[str, Any]:
-        item = await client_.get_item(item_id)
-        return {"summary": f"Item {item.name}", "item": _item_view(item)}
+        return await service.inventory_get_item(item_id=item_id)
 
     @mcp.tool(annotations=READ_ONLY)
     async def inventory_search_items(query: str, limit: int = 10) -> dict[str, Any]:
@@ -181,19 +75,7 @@ def register_tools(
         Use for questions like "do we stock jaipur bedsheets" or "find item
         LK-RUG-005". Returns up to `limit` matching items.
         """
-        return await guarded(
-            "inventory_search_items",
-            {"query": query, "limit": max(limit, 1)},
-            lambda: _search_items(client, query, limit),
-        )
-
-    async def _search_items(client_: ZohoInventoryClient, query: str, limit: int) -> dict[str, Any]:
-        items = await client_.search_items(query, limit=max(limit, 1))
-        return {
-            "summary": f"{len(items)} items matched \"{query}\"",
-            "count": len(items),
-            "items": [_item_view(item) for item in items],
-        }
+        return await service.inventory_search_items(query=query, limit=limit)
 
     @mcp.tool(annotations=READ_ONLY)
     async def orders_list_sales_orders(
@@ -205,24 +87,9 @@ def register_tools(
 
         Use for "show recent orders" or "which orders are still confirmed" by
         passing a status filter such as draft, confirmed, or fulfilled. Returns
-        order number, customer, date, status, and total for each order.
+        order number, customer, date, status, currency_code, and total.
         """
-        clamped = min(max(per_page, 1), MAX_PER_PAGE)
-        safe_page = max(page, 1)
-        return await guarded(
-            "orders_list_sales_orders",
-            {"page": safe_page, "per_page": clamped, "status": status},
-            lambda: _list_orders(client, safe_page, clamped, status),
-        )
-
-    async def _list_orders(
-        client_: ZohoInventoryClient, page: int, per_page: int, status: str | None
-    ) -> dict[str, Any]:
-        result = await client_.list_sales_orders(page=page, per_page=per_page, status=status)
-        view = _orders_page_view(result, page=page)
-        if status:
-            view["filtered_by_status"] = status
-        return view
+        return await service.orders_list_sales_orders(page=page, per_page=per_page, status=status)
 
     @mcp.tool(annotations=READ_ONLY)
     async def orders_get_sales_order(salesorder_id: str) -> dict[str, Any]:
@@ -230,17 +97,9 @@ def register_tools(
 
         Accepts Zoho ids (from a previous call), merchant numbers (SO-00005), or
         reference codes (LK-SO-018-20260914). Returns the full order including
-        line items, quantities, rates, and totals.
+        currency_code, currency_symbol, line items, quantities, rates, and totals.
         """
-        return await guarded(
-            "orders_get_sales_order",
-            {"salesorder_id": salesorder_id},
-            lambda: _get_order(client, salesorder_id),
-        )
-
-    async def _get_order(client_: ZohoInventoryClient, salesorder_id: str) -> dict[str, Any]:
-        order = await client_.get_sales_order(salesorder_id)
-        return {"summary": f"Order {order.salesorder_number or order.salesorder_id}", "sales_order": _order_view(order)}
+        return await service.orders_get_sales_order(salesorder_id=salesorder_id)
 
     @mcp.tool(annotations=READ_ONLY)
     async def orders_search_sales_orders(query: str, limit: int = 10) -> dict[str, Any]:
@@ -249,19 +108,7 @@ def register_tools(
         Use for "orders for Aarav Sharma" or "find order LK-SO-005". Returns up
         to `limit` matching orders.
         """
-        return await guarded(
-            "orders_search_sales_orders",
-            {"query": query, "limit": max(limit, 1)},
-            lambda: _search_orders(client, query, limit),
-        )
-
-    async def _search_orders(client_: ZohoInventoryClient, query: str, limit: int) -> dict[str, Any]:
-        orders = await client_.search_sales_orders(query, limit=max(limit, 1))
-        return {
-            "summary": f"{len(orders)} sales orders matched \"{query}\"",
-            "count": len(orders),
-            "sales_orders": [_order_view(order) for order in orders],
-        }
+        return await service.orders_search_sales_orders(query=query, limit=limit)
 
     return {
         "inventory_list_items": inventory_list_items,

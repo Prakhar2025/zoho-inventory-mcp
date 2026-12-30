@@ -234,7 +234,16 @@ def seed_orders(token: str, org_id: str, contacts: dict[str, str], items: dict[s
             "notes": note,
         }
         created = zoho_request("POST", "/salesorders", token, org_id, payload).get("salesorder", {})
-        print(f"  order created: {reference} ({created.get('status', '?')})")
+        so_id = created.get("salesorder_id")
+        status = created.get("status", "?")
+        # Keep the 2 newest orders in draft so status filters have both confirmed and draft rows.
+        if so_id and days_ago > 4:
+            try:
+                zoho_request("POST", f"/salesorders/{so_id}/status/confirmed", token, org_id)
+                status = "confirmed"
+            except RuntimeError as exc:
+                print(f"    warning: could not confirm {reference}: {exc}")
+        print(f"  order created: {reference} ({status})")
         created_count += 1
     print(f"  orders: {created_count} created, {skipped} already existed")
 

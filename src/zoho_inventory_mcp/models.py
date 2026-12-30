@@ -6,7 +6,7 @@ so Zoho can add fields without breaking the connector.
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 
 class Item(BaseModel):
@@ -48,5 +48,10 @@ class SalesOrder(BaseModel):
     status: str | None = None
     customer_name: str | None = None
     total: float | None = None
-    currency: str | None = None
+    # Zoho list returns currency_code and detail returns both currency_code and
+    # currency_symbol (never "currency"). Accept legacy "currency" as an alias.
+    currency_code: str | None = Field(
+        default=None, validation_alias=AliasChoices("currency_code", "currency")
+    )
+    currency_symbol: str | None = None
     line_items: list[LineItem] = Field(default_factory=list)

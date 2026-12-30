@@ -1,9 +1,14 @@
-"""Connector configuration, loaded from environment variables or a local .env file."""
+"""Connector configuration, loaded from environment variables, .env, or SSM."""
 
+import json
+import logging
+import os
 from functools import lru_cache
 from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
 
 # Data-center-aware base URLs. Zoho documentation examples often show the US
 # domains, but organizations live on region-specific hosts, so both halves are
@@ -37,9 +42,16 @@ class Settings(BaseSettings):
 
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     audit_log_path: str = "logs/audit.jsonl"
+    audit_redact_pii: bool = True
+    audit_to_stdout: bool = False
 
-    # Demo agent (agent/demo.py): Bedrock model id used for the merchant walkthrough.
+    # Demo agent (agent/demo.py, console): Bedrock model id and hard output cap.
     bedrock_model_id: str = ""
+    bedrock_max_tokens: int = 450
+
+    # Hosted runtime controls (no secrets in Lambda env vars: SSM SecureString).
+    ssm_param_name: str = ""
+    zoho_tool_mode: Literal["stdio", "inprocess"] = "stdio"
 
     @property
     def accounts_base(self) -> str:
@@ -61,6 +73,30 @@ class Settings(BaseSettings):
         )
 
 
+def _apply_ssm_secrets(settings: Settings) -> Settings:
+    """Populate missing Zoho credentials from an SSM SecureString JSON parameter."""
+    if not settings.ssm_param_name or settings.is_configured:
+        return settings
+    import boto3
+
+    region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1"
+    ssm = boto3.client("ssm", region_name=region)
+    resp = ssm.get_parameter(Name=settings.ssm_param_name, WithDecryption=True)
+    raw = json.loads(resp["Parameter"]["Value"])
+    if not isinstance(raw, dict):
+        raise TypeError("SSM parameter value must be a JSON object")
+    updates = {}
+    for key in ("zoho_client_id", "zoho_client_secret", "zoho_refresh_token", "zoho_org_id", "zoho_dc"):
+        env_key = key.upper()
+        if not getattr(settings, key) and raw.get(env_key):
+            updates[key] = str(raw[env_key])
+        elif not getattr(settings, key) and raw.get(key):
+            updates[key] = str(raw[key])
+    # Never log secret values.
+    logger.info("loaded %d configuration field(s) from SSM parameter", len(updates))
+    return settings.model_copy(update=updates)
+
+
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    return _apply_ssm_secrets(Settings())

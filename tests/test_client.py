@@ -350,3 +350,53 @@ async def test_search_sales_orders_matches_customer_and_reference(client, respx_
     matches = await client.search_sales_orders("aarav")
 
     assert [order.salesorder_id for order in matches] == ["so1"]
+
+
+async def test_sales_order_maps_zoho_currency_code_and_symbol(client, respx_mock):
+    zoho_order = dict(ORDER)
+    zoho_order.pop("currency", None)
+    zoho_order["currency_code"] = "INR"
+    zoho_order["currency_symbol"] = "Rs."
+    respx_mock.get(f"{API_BASE}/salesorders/so1").mock(
+        return_value=httpx.Response(200, json={"code": 0, "salesorder": zoho_order})
+    )
+
+    order = await client.get_sales_order("so1")
+
+    assert order.currency_code == "INR"
+    assert order.currency_symbol == "Rs."
+
+
+async def test_rejects_path_injection_identifiers(client):
+    with pytest.raises(ValidationError, match="invalid item"):
+        await client.get_item("../salesorders")
+    with pytest.raises(ValidationError, match="invalid sales order"):
+        await client.get_sales_order("SO-1?per_page=200")
+
+
+async def test_rejects_invalid_sales_order_status(client):
+    with pytest.raises(ValidationError, match="unsupported status"):
+        await client.list_sales_orders(status="drop_table")
+
+
+async def test_search_items_fallback_paginates_past_first_page(client, respx_mock):
+    page1_item = {"item_id": "x1", "name": "Other Product", "sku": "LK-OTH-001", "rate": 100.0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "search_text" in request.url.params:
+            return httpx.Response(200, json={"code": 0, "items": []})
+        if request.url.params.get("page") == "1":
+            return httpx.Response(
+                200,
+                json={"code": 0, "items": [page1_item], "page_context": {"has_more_page": True}},
+            )
+        return httpx.Response(
+            200,
+            json={"code": 0, "items": [ITEM_A], "page_context": {"has_more_page": False}},
+        )
+
+    respx_mock.get(f"{API_BASE}/items").mock(side_effect=handler)
+
+    matches = await client.search_items("jaipur bedsheets")
+
+    assert [item.item_id for item in matches] == ["i1"]

@@ -83,3 +83,29 @@ async def test_http_failure_raises_auth_error(respx_mock, http):
 
     with pytest.raises(AuthError, match="403"):
         await manager.get_access_token()
+
+
+async def test_non_json_refresh_payload_raises_auth_error(respx_mock, http):
+    respx_mock.post(TOKEN_URL).mock(return_value=httpx.Response(200, text="<html>proxy error</html>"))
+    manager = make_manager(http)
+
+    with pytest.raises(AuthError, match="non-JSON"):
+        await manager.get_access_token()
+
+
+async def test_concurrent_force_refresh_deduplicates_when_failed_token_passed(respx_mock, http):
+    route = respx_mock.post(TOKEN_URL).mock(
+        side_effect=[
+            httpx.Response(200, json={"access_token": "t1", "expires_in": 3600}),
+            httpx.Response(200, json={"access_token": "t2", "expires_in": 3600}),
+        ]
+    )
+    manager = make_manager(http)
+    stale = await manager.get_access_token()
+
+    results = await asyncio.gather(
+        *(manager.get_access_token(force_refresh=True, failed_token=stale) for _ in range(4))
+    )
+
+    assert results == ["t2", "t2", "t2", "t2"]
+    assert route.call_count == 2  # warm-up plus exactly one rotation

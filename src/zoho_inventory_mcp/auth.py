@@ -45,14 +45,28 @@ class TokenManager:
         self._access_token: str | None = None
         self._expires_at = 0.0
 
-    async def get_access_token(self, *, force_refresh: bool = False) -> str:
-        """Return a valid access token, refreshing at most once concurrently."""
+    async def get_access_token(
+        self, *, force_refresh: bool = False, failed_token: str | None = None
+    ) -> str:
+        """Return a valid access token, refreshing at most once concurrently.
+
+        When a caller hits 401 and passes `failed_token`, another caller that
+        already rotated the cached token satisfies this caller without firing a
+        duplicate refresh flight.
+        """
         if not force_refresh and self._cache_valid():
             return self._access_token  # type: ignore[return-value]
         async with self._lock:
-            # Another caller may have refreshed while we waited on the lock.
             if not force_refresh and self._cache_valid():
                 return self._access_token  # type: ignore[return-value]
+            if (
+                force_refresh
+                and failed_token is not None
+                and self._access_token is not None
+                and self._access_token != failed_token
+                and self._cache_valid()
+            ):
+                return self._access_token
             await self._refresh()
             return self._access_token  # type: ignore[return-value]
 
@@ -71,10 +85,14 @@ class TokenManager:
         )
         if resp.status_code != 200:
             raise AuthError(f"token refresh failed with HTTP {resp.status_code}", code=resp.status_code)
-        payload = resp.json()
-        if "access_token" not in payload:
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise AuthError("token refresh returned non-JSON payload") from exc
+        if not isinstance(payload, dict) or "access_token" not in payload:
             # Zoho signals bad grants with HTTP 200 and an error payload.
-            raise AuthError(f"token refresh rejected: {payload.get('error', 'unknown error')}")
+            err = payload.get("error", "unknown error") if isinstance(payload, dict) else "unexpected payload"
+            raise AuthError(f"token refresh rejected: {err}")
         self._access_token = payload["access_token"]
         self._expires_at = time.monotonic() + float(payload.get("expires_in", 3600))
         logger.debug("access token refreshed, expires in %s seconds", payload.get("expires_in"))

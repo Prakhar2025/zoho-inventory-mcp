@@ -125,3 +125,34 @@ async def test_orders_list_includes_filter_metadata(tools):
 
     assert payload["filtered_by_status"] == "confirmed"
     assert payload["has_more"] is True
+
+
+async def test_orders_page_view_computes_deterministic_total():
+    from zoho_inventory_mcp.tools import orders_page_view
+
+    orders = [
+        SalesOrder(salesorder_id="1", total=1347.0, currency_code="INR"),
+        SalesOrder(salesorder_id="2", total=1899.0, currency_code="INR"),
+    ]
+    view = orders_page_view(Page(records=orders, page=1, per_page=25, has_more=False), page=1)
+    assert view["page_total"] == 3246.0
+    assert view["all_matching_total"] == 3246.0
+    assert view["page_total_currency"] == "INR"
+
+
+async def test_audit_log_redacts_customer_search_query_and_secrets(tmp_path):
+    audit_path = tmp_path / "audit.jsonl"
+    audit = AuditLogger(audit_path, redact_pii=True)
+
+    await audit.record(
+        tool="orders_search_sales_orders",
+        params={"query": "Sneha Iyer", "limit": 10, "access_token": "super-secret"},
+        status="ok",
+        duration_ms=12.3,
+    )
+
+    entry = json.loads(audit_path.read_text(encoding="utf-8").strip())
+    assert "Sneha Iyer" not in json.dumps(entry)
+    assert "super-secret" not in json.dumps(entry)
+    assert entry["params"]["access_token"] == "[redacted]"
+    assert entry["params"]["query"].startswith("[redacted sha256:")

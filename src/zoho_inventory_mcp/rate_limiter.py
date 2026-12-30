@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import random
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 
 class RateLimiter:
-    """Serial call pacing plus retry backoff policy."""
+    """Serial call pacing (concurrency 1) plus retry backoff policy."""
 
     def __init__(
         self,
@@ -34,20 +36,30 @@ class RateLimiter:
         self._base_delay = base_delay
         self._max_delay = max_delay
         self._next_slot = 0.0
+        self._lock = asyncio.Lock()
+        self._inflight = asyncio.Semaphore(1)
 
     @property
     def max_retries(self) -> int:
         return self._max_retries
 
     async def acquire(self) -> None:
-        """Reserve the next call slot, sleeping if calls arrive too fast."""
-        loop = asyncio.get_running_loop()
-        now = loop.time()
-        wait = self._next_slot - now
-        if wait > 0:
-            await self._sleep(wait)
+        """Reserve the next call slot atomically, sleeping if calls arrive too fast."""
+        async with self._lock:
+            loop = asyncio.get_running_loop()
             now = loop.time()
-        self._next_slot = max(now, self._next_slot) + self._min_interval
+            wait = self._next_slot - now
+            if wait > 0:
+                await self._sleep(wait)
+                now = loop.time()
+            self._next_slot = max(now, self._next_slot) + self._min_interval
+
+    @asynccontextmanager
+    async def slot(self) -> AsyncIterator[None]:
+        """Enforce concurrency 1 in flight and minimum spacing between call starts."""
+        async with self._inflight:
+            await self.acquire()
+            yield
 
     async def backoff(self, attempt: int, retry_after: float | None = None) -> None:
         """Wait before retrying after a throttled or failed attempt.

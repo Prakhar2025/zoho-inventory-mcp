@@ -1,5 +1,6 @@
 """RateLimiter: spacing between calls and retry backoff policy."""
 
+import asyncio
 import time
 
 from zoho_inventory_mcp.rate_limiter import RateLimiter
@@ -14,6 +15,38 @@ async def test_acquire_enforces_minimum_spacing():
     elapsed = time.perf_counter() - started
 
     assert elapsed >= 0.04
+
+
+async def test_concurrent_acquire_serializes_slots():
+    limiter = RateLimiter(min_interval=0.03)
+    timestamps: list[float] = []
+
+    async def worker() -> None:
+        await limiter.acquire()
+        timestamps.append(time.perf_counter())
+
+    await asyncio.gather(*(worker() for _ in range(3)))
+
+    timestamps.sort()
+    assert timestamps[1] - timestamps[0] >= 0.02
+    assert timestamps[2] - timestamps[1] >= 0.02
+
+
+async def test_slot_enforces_single_inflight_request():
+    limiter = RateLimiter(min_interval=0.0)
+    active = 0
+    max_active = 0
+
+    async def worker() -> None:
+        nonlocal active, max_active
+        async with limiter.slot():
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.02)
+            active -= 1
+
+    await asyncio.gather(*(worker() for _ in range(4)))
+    assert max_active == 1
 
 
 async def test_acquire_does_not_wait_on_first_call():
