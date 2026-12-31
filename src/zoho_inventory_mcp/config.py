@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     bedrock_max_tokens: int = 450
 
     # Hosted runtime controls (no secrets in Lambda env vars: SSM SecureString).
+    aws_region: str = "ap-south-1"
     ssm_param_name: str = ""
     zoho_tool_mode: Literal["stdio", "inprocess"] = "stdio"
 
@@ -79,7 +80,12 @@ def _apply_ssm_secrets(settings: Settings) -> Settings:
         return settings
     import boto3
 
-    region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1"
+    region = (
+        os.environ.get("AWS_REGION")
+        or os.environ.get("AWS_DEFAULT_REGION")
+        or settings.aws_region
+        or "ap-south-1"
+    )
     ssm = boto3.client("ssm", region_name=region)
     resp = ssm.get_parameter(Name=settings.ssm_param_name, WithDecryption=True)
     raw = json.loads(resp["Parameter"]["Value"])

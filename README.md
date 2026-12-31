@@ -9,7 +9,7 @@ rate-limit handling, structured errors, an audit log, and an eval suite.
 Built as the assignment submission for the **Forward Deployed Engineer, Agent Studio** role
 at Razorpay.
 
-Live hosted console: [https://d226yswxzvpqki.cloudfront.net](https://d226yswxzvpqki.cloudfront.net) (private S3 + CloudFront OAC, API Gateway, Lambda in-process mode, SSM `SecureString`, DynamoDB quota guard).
+Live hosted console: [https://d2icybmz6ypn9m.cloudfront.net](https://d2icybmz6ypn9m.cloudfront.net) (AWS `ap-south-1` Mumbai: private S3 + CloudFront OAC, API Gateway, Lambda in-process pooled mode, SSM `SecureString`, DynamoDB quota guard).
 
 Demo video: [Watch 75-second walkthrough](https://github.com/user-attachments/assets/4be3b703-05f3-499e-9593-941cc8701109) (script in [docs/05-DEMO-VIDEO-SCRIPT.md](docs/05-DEMO-VIDEO-SCRIPT.md)).
 

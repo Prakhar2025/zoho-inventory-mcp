@@ -36,7 +36,7 @@ class QuotaGuard:
         *,
         daily_limit: int = 40,
         ip_hourly_limit: int = 10,
-        region: str = "us-east-1",
+        region: str = "ap-south-1",
         salt: str = "",
         table: object | None = None,
     ) -> None:

@@ -36,7 +36,10 @@ def build_runtime(settings: Settings) -> tuple[ZohoInventoryClient, AuditLogger]
             "connector is not configured: set ZOHO_CLIENT_ID, ZOHO_CLIENT_SECRET, "
             "ZOHO_REFRESH_TOKEN, and ZOHO_ORG_ID in .env or SSM (see .env.example)"
         )
-    http = httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=10.0))
+    http = httpx.AsyncClient(
+        timeout=httpx.Timeout(20.0, connect=10.0),
+        limits=httpx.Limits(max_connections=2, max_keepalive_connections=1, keepalive_expiry=30.0),
+    )
     tokens = TokenManager(
         http,
         settings.accounts_base,

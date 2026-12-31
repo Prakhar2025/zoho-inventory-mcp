@@ -1,6 +1,6 @@
 """Deploy (or update) the hardened console hosting stack and verify it live.
 
-    .venv/Scripts/python infra/deploy.py
+    .venv/Scripts/python infra/deploy.py [--region ap-south-1]
 
 Security posture:
   - Reads Zoho credentials from local .env and writes them directly into an
@@ -10,11 +10,15 @@ Security posture:
   - Console S3 bucket is private behind CloudFront Origin Access Control (OAC).
   - DynamoDB atomic quota caps daily total and per-hashed-IP hourly calls.
   - Lambda ReservedConcurrentExecutions=2 and CloudWatch RetentionInDays=7.
+  - Globally unique resource names include the AWS region for zero-downtime
+    blue-green migrations across regions.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import secrets
 import sys
 import time
@@ -26,7 +30,7 @@ import boto3
 INFRA_DIR = Path(__file__).resolve().parent
 REPO_ROOT = INFRA_DIR.parent
 STACK = "zohomcp-dev"
-REGION = "us-east-1"
+DEFAULT_REGION = os.environ.get("AWS_REGION", "ap-south-1")
 SSM_PARAM_NAME = "/zohomcp/dev/zoho"
 PLACEHOLDER_DOMAIN = "aws.amazon.com"
 
@@ -47,12 +51,15 @@ def load_env() -> dict[str, str]:
     return values
 
 
-def ensure_private_bucket(s3, name: str) -> None:
+def ensure_private_bucket(s3, name: str, region: str) -> None:
     try:
         s3.head_bucket(Bucket=name)
     except Exception:  # noqa: BLE001
-        print(f"creating private bucket {name}")
-        s3.create_bucket(Bucket=name)
+        print(f"creating private bucket {name} in {region}")
+        kwargs: dict = {"Bucket": name}
+        if region != "us-east-1":
+            kwargs["CreateBucketConfiguration"] = {"LocationConstraint": region}
+        s3.create_bucket(**kwargs)
         s3.get_waiter("bucket_exists").wait(Bucket=name)
     s3.put_public_access_block(
         Bucket=name,
@@ -101,14 +108,14 @@ def upload_static(s3, bucket: str) -> None:
 
 
 def cfn_parameters(
-    account_id: str,
+    deploy_bucket: str,
     zip_key: str,
     api_domain: str,
     bedrock_model_id: str,
     quota_ip_salt: str,
 ) -> list[dict]:
     return [
-        {"ParameterKey": "DeployBucketName", "ParameterValue": f"zohomcp-dev-deploy-{account_id}"},
+        {"ParameterKey": "DeployBucketName", "ParameterValue": deploy_bucket},
         {"ParameterKey": "ZipObjectKey", "ParameterValue": zip_key},
         {"ParameterKey": "SsmParamName", "ParameterValue": SSM_PARAM_NAME},
         {"ParameterKey": "BedrockModelId", "ParameterValue": bedrock_model_id},
@@ -143,16 +150,22 @@ def deploy_changeset(cfn, template_body: str, parameters: list[dict], *, created
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--region", default=DEFAULT_REGION, help="AWS region (default: ap-south-1)")
+    args = parser.parse_args()
+    region = args.region
+
     env = load_env()
     for key in ("ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_REFRESH_TOKEN", "ZOHO_ORG_ID"):
         if not env.get(key):
             raise SystemExit(f"{key} missing in .env")
 
-    account_id = boto3.client("sts", region_name=REGION).get_caller_identity()["Account"]
-    s3 = boto3.client("s3", region_name=REGION)
-    ssm = boto3.client("ssm", region_name=REGION)
-    cfn = boto3.client("cloudformation", region_name=REGION)
+    account_id = boto3.client("sts", region_name=region).get_caller_identity()["Account"]
+    s3 = boto3.client("s3", region_name=region)
+    ssm = boto3.client("ssm", region_name=region)
+    cfn = boto3.client("cloudformation", region_name=region)
 
+    print(f"deploying {STACK} to region {region} ...")
     upload_ssm_secrets(ssm, env)
 
     zip_key = "lambda-bundle.zip"
@@ -161,15 +174,15 @@ def main() -> int:
     from build_lambda import build
 
     zip_path = build(fresh=False)
-    deploy_bucket = f"zohomcp-dev-deploy-{account_id}"
-    ensure_private_bucket(s3, deploy_bucket)
+    deploy_bucket = f"zohomcp-dev-deploy-{account_id}-{region}"
+    ensure_private_bucket(s3, deploy_bucket, region)
     s3.put_object(
         Bucket=deploy_bucket,
         Key=zip_key,
         Body=zip_path.read_bytes(),
         ServerSideEncryption="AES256",
     )
-    print(f"bundle uploaded ({zip_path.stat().st_size / 1e6:.2f} MB) to private deploy bucket")
+    print(f"bundle uploaded ({zip_path.stat().st_size / 1e6:.2f} MB) to {deploy_bucket}")
 
     bedrock_model_id = env.get("BEDROCK_MODEL_ID") or "global.amazon.nova-2-lite-v1:0"
     quota_ip_salt = secrets.token_hex(16)
@@ -178,8 +191,8 @@ def main() -> int:
     # Early-validation hook requires resolvable custom origin domains at creation.
     stack_exists = _stack_status(cfn) is not None
     if not stack_exists:
-        print(f"phase 1: creating stack {STACK} ...")
-        params = cfn_parameters(account_id, zip_key, PLACEHOLDER_DOMAIN, bedrock_model_id, quota_ip_salt)
+        print(f"phase 1: creating stack {STACK} in {region} ...")
+        params = cfn_parameters(deploy_bucket, zip_key, PLACEHOLDER_DOMAIN, bedrock_model_id, quota_ip_salt)
         deploy_changeset(cfn, template_body, params, created=True)
         cfn.get_waiter("stack_create_complete").wait(StackName=STACK)
         print("stack created")
@@ -193,7 +206,7 @@ def main() -> int:
     api_domain = outputs["ApiBaseUrl"].split("https://")[1].split("/")[0]
 
     print(f"phase 2: repointing CloudFront /api/* origin at {api_domain} ...")
-    params = cfn_parameters(account_id, zip_key, api_domain, bedrock_model_id, quota_ip_salt)
+    params = cfn_parameters(deploy_bucket, zip_key, api_domain, bedrock_model_id, quota_ip_salt)
     deploy_changeset(cfn, template_body, params, created=False)
     cfn.get_waiter("stack_update_complete").wait(StackName=STACK)
     outputs = {
@@ -202,7 +215,7 @@ def main() -> int:
     }
 
     # Ensure Lambda picks up updated zip bytes when the key name is reused.
-    lam = boto3.client("lambda", region_name=REGION)
+    lam = boto3.client("lambda", region_name=region)
     lam.update_function_code(
         FunctionName="zohomcp-dev-backend",
         S3Bucket=deploy_bucket,
@@ -215,11 +228,11 @@ def main() -> int:
     upload_static(s3, console_bucket)
 
     rest_api_id = api_domain.split(".")[0]
-    apigw = boto3.client("apigateway", region_name=REGION)
+    apigw = boto3.client("apigateway", region_name=region)
     apigw.create_deployment(restApiId=rest_api_id, stageName="dev")
     print("api gateway restaged")
 
-    cf = boto3.client("cloudfront", region_name=REGION)
+    cf = boto3.client("cloudfront", region_name=region)
     cf.create_invalidation(
         DistributionId=outputs["DistributionId"],
         InvalidationBatch={
@@ -242,7 +255,7 @@ def main() -> int:
         print("health check did not pass yet; check CloudWatch logs for /aws/lambda/zohomcp-dev-backend")
         return 1
 
-    print(f"\nLIVE: {public_url}")
+    print(f"\nLIVE ({region}): {public_url}")
     return 0
 
 

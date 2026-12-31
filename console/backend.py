@@ -49,7 +49,7 @@ _quota = QuotaGuard(
     table_name=os.environ.get("QUOTA_TABLE_NAME", ""),
     daily_limit=int(os.environ.get("MAX_DAILY_REQUESTS", "40")),
     ip_hourly_limit=int(os.environ.get("MAX_IP_HOURLY_REQUESTS", "10")),
-    region=os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1",
+    region=os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "ap-south-1",
 )
 
 

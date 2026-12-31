@@ -49,7 +49,7 @@ someone who was not here when it started.
 | P4 | done | demo agent live, transcript in agent/transcript.md |
 | P5 | done | evals 16/16 pass (tightened with negative and currency/sum checks), report in evals/report.md |
 | P6 | done | README, CAPABILITIES, what-broke log (docs/06-WHAT-BROKE.md), demo video shipped |
-| P7 | done | Hardened AWS stack live at https://d226yswxzvpqki.cloudfront.net |
+| P7 | done | Hardened AWS stack live in ap-south-1 Mumbai at https://d2icybmz6ypn9m.cloudfront.net |
 | P8 | done | Public GitHub repo pushed (Prakhar2025/zoho-inventory-mcp) |
 | P9 | done | Console live locally and on AWS (in-process mode), 60 unit tests passing |
 
@@ -92,10 +92,9 @@ All phases (P0 through P9) are deployed and verified. Record the 3-minute Chef P
 - Actual model id used for the Bedrock demo agent: global.amazon.nova-2-lite-v1:0
 - Zoho sales orders return `currency_code` (list and detail) and `currency_symbol` (detail),
   never `currency`
-- Hosted AWS console live at `https://d226yswxzvpqki.cloudfront.net` (private S3 + CloudFront
-  OAC, API Gateway REST, Lambda `console.handler.handler` in `inprocess` mode, SSM Standard
-  SecureString `/zohomcp/dev/zoho`, DynamoDB TTL quota table `zohomcp-dev-quota`,
-  `ReservedConcurrentExecutions: 2`, CloudWatch 7-day retention)
+- Hosted AWS console live in `ap-south-1` (Mumbai) at `https://d2icybmz6ypn9m.cloudfront.net`
+  (migrated blue-green from `us-east-1`; persistent daemon loop + pooled `httpx.AsyncClient`
+  dropped `avg_tool_ms` from `1,375 ms` to `450 ms` and warm turns to `1.79s`)
 - Cached Lambda bundle (`infra/.aws-lambda-build/bundle.zip`) ships `mcp 1.10.1` without
   `mcp.server.mcpserver`; `inprocess` mode avoids importing `mcp 2.x` in Lambda
 

@@ -33,7 +33,7 @@ Resources:
   ConsoleBucket:
     Type: AWS::S3::Bucket
     Properties:
-      BucketName: !Sub "zohomcp-dev-console-${AWS::AccountId}"
+      BucketName: !Sub "zohomcp-dev-console-${AWS::AccountId}-${AWS::Region}"
       BucketEncryption:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault:
@@ -48,7 +48,7 @@ Resources:
     Type: AWS::CloudFront::OriginAccessControl
     Properties:
       OriginAccessControlConfig:
-        Name: zohomcp-dev-console-oac
+        Name: !Sub "zohomcp-dev-console-oac-${AWS::Region}"
         Description: Restrict S3 console bucket reads to CloudFront only
         OriginAccessControlOriginType: s3
         SigningBehavior: always
@@ -97,7 +97,7 @@ Resources:
   BackendRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: !Sub "zohomcp-dev-backend-${AWS::AccountId}"
+      RoleName: !Sub "zohomcp-dev-backend-${AWS::AccountId}-${AWS::Region}"
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -229,7 +229,7 @@ Resources:
   UrlRewriteFunction:
     Type: AWS::CloudFront::Function
     Properties:
-      Name: zohomcp-dev-index-rewrite
+      Name: !Sub "zohomcp-dev-index-rewrite-${AWS::Region}"
       AutoPublish: true
       FunctionConfig:
         Comment: Serve index.html for directory roots (S3 REST origin does not).

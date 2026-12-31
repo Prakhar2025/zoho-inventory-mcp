@@ -3,19 +3,20 @@
 Supports two tool transports over the same six read-only operations:
   1. `stdio` (default locally): spawns `python -m zoho_inventory_mcp` via MCP.
   2. `inprocess` (Lambda): wraps `zoho_inventory_mcp.tools.ToolService` directly
-     as Strands tools so no child subprocess or mcp 2.x dependency is needed.
+     as Strands tools on a persistent daemon event loop so the pooled
+     `httpx.AsyncClient`, OAuth token cache, and concurrency-1 pacing stay warm
+     across tool calls and invocations with no subprocess or mcp 2.x dependency.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
-import httpx
 from strands import Agent, tool
 from strands.models import BedrockModel
 
@@ -39,12 +40,24 @@ AGENT_SYSTEM_PROMPT = (
     "short and factual."
 )
 
-# Warm-container cache for Lambda in-process mode (avoids refreshing OAuth token
-# or violating Zoho pacing across back-to-back calls inside the same container).
-_cache_lock = threading.Lock()
-_cached_token: str | None = None
-_cached_expires_at: float = 0.0
-_last_call_mono: float = 0.0
+# Persistent daemon loop holding one pooled httpx client, TokenManager,
+# RateLimiter, and AuditLogger per warm Lambda container.
+_loop_lock = threading.Lock()
+_bg_loop: asyncio.AbstractEventLoop | None = None
+_bg_service: Any = None
+
+
+def resolve_aws_region() -> str:
+    """Resolve AWS region from Lambda/CLI env or Settings, defaulting to ap-south-1."""
+    from zoho_inventory_mcp.config import get_settings
+
+    settings = get_settings()
+    return (
+        os.environ.get("AWS_REGION")
+        or os.environ.get("AWS_DEFAULT_REGION")
+        or settings.aws_region
+        or "ap-south-1"
+    )
 
 
 def resolve_model_id() -> str:
@@ -67,78 +80,48 @@ def start_mcp_client():
     return client
 
 
-def build_inprocess_tools() -> list[Any]:
-    """Build Strands tools that call ToolService directly inside the process.
+def _get_inprocess_service(settings):
+    global _bg_loop, _bg_service
+    from zoho_inventory_mcp.tools import ToolService, build_runtime
 
-    Used on AWS Lambda where spawning a stdio MCP child process failed and
-    the cached manylinux bundle ships mcp 1.x instead of mcp 2.x. Each tool
-    creates a short-lived AsyncClient inside its own loop (properly closed via
-    `async with`), while preserving the cached OAuth token and call pacing
-    across warm invocations with a thread lock.
-    """
-    from zoho_inventory_mcp.audit import AuditLogger
-    from zoho_inventory_mcp.auth import TokenManager
-    from zoho_inventory_mcp.client import ZohoInventoryClient
+    with _loop_lock:
+        if _bg_loop is None or _bg_loop.is_closed():
+            loop = asyncio.new_event_loop()
+            ready = threading.Event()
+
+            def _serve() -> None:
+                asyncio.set_event_loop(loop)
+                ready.set()
+                loop.run_forever()
+
+            thread = threading.Thread(target=_serve, name="zoho-inprocess-loop", daemon=True)
+            thread.start()
+            if not ready.wait(timeout=5.0):
+                raise RuntimeError("failed to start in-process event loop")
+            _bg_loop = loop
+            _bg_service = None
+
+        if _bg_service is None:
+
+            async def _init():
+                client, audit = build_runtime(settings)
+                return ToolService(client, audit)
+
+            _bg_service = asyncio.run_coroutine_threadsafe(_init(), _bg_loop).result(timeout=10.0)
+        return _bg_loop, _bg_service
+
+
+def build_inprocess_tools() -> list[Any]:
+    """Build Strands tools executing ToolService on a warm pooled event loop."""
     from zoho_inventory_mcp.config import get_settings
-    from zoho_inventory_mcp.errors import AuthError
-    from zoho_inventory_mcp.rate_limiter import RateLimiter
-    from zoho_inventory_mcp.tools import ToolService
 
     settings = get_settings()
-    if not settings.is_configured:
-        raise AuthError(
-            "connector is not configured: set ZOHO_CLIENT_ID, ZOHO_CLIENT_SECRET, "
-            "ZOHO_REFRESH_TOKEN, and ZOHO_ORG_ID in .env or SSM (see .env.example)"
-        )
+    # Eagerly validate config and warm the runtime at startup.
+    _get_inprocess_service(settings)
 
     def _run(coro_factory):
-        global _last_call_mono
-
-        # Cross-call pacing across sequential invocations on a warm Lambda.
-        with _cache_lock:
-            now = time.monotonic()
-            wait = (_last_call_mono + settings.call_spacing_seconds) - now
-            if wait > 0:
-                time.sleep(wait)
-            _last_call_mono = time.monotonic()
-            seed_token = _cached_token
-            seed_expires_at = _cached_expires_at
-
-        async def _execute():
-            global _cached_token, _cached_expires_at
-            async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=10.0)) as http:
-                tokens = TokenManager(
-                    http,
-                    settings.accounts_base,
-                    settings.zoho_client_id,
-                    settings.zoho_client_secret,
-                    settings.zoho_refresh_token,
-                )
-                if seed_token is not None:
-                    tokens._access_token = seed_token
-                    tokens._expires_at = seed_expires_at
-                limiter = RateLimiter(min_interval=settings.call_spacing_seconds)
-                client = ZohoInventoryClient(
-                    http,
-                    tokens,
-                    api_base=settings.api_base,
-                    org_id=settings.zoho_org_id,
-                    rate_limiter=limiter,
-                )
-                audit = AuditLogger(
-                    settings.audit_log_path,
-                    redact_pii=settings.audit_redact_pii,
-                    emit_stdout=settings.audit_to_stdout,
-                )
-                service = ToolService(client, audit)
-                result = await coro_factory(service)
-                if tokens._access_token is not None:
-                    with _cache_lock:
-                        _cached_token = tokens._access_token
-                        _cached_expires_at = tokens._expires_at
-                return result
-
-        return asyncio.run(_execute())
+        loop, service = _get_inprocess_service(settings)
+        return asyncio.run_coroutine_threadsafe(coro_factory(service), loop).result(timeout=24.0)
 
     @tool
     def inventory_list_items(page: int = 1, per_page: int = 25) -> dict[str, Any]:
@@ -203,7 +186,7 @@ def make_agent(tools: list) -> Agent:
     return Agent(
         model=BedrockModel(
             model_id=model_id,
-            region_name="us-east-1",
+            region_name=resolve_aws_region(),
             max_tokens=settings.bedrock_max_tokens,
         ),
         tools=tools,

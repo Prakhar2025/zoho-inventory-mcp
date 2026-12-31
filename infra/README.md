@@ -23,8 +23,22 @@ with zero Docker and minimal cost:
 
 ## Live URL
 
-- Public Console: `https://d226yswxzvpqki.cloudfront.net`
-- Health endpoint: `https://d226yswxzvpqki.cloudfront.net/api/health`
+- Public Console (`ap-south-1` Mumbai): `https://d2icybmz6ypn9m.cloudfront.net`
+- Health endpoint: `https://d2icybmz6ypn9m.cloudfront.net/api/health`
+
+## Region & latency notes (`ap-south-1` vs initial `us-east-1`)
+
+Migrated blue-green from `us-east-1` (Virginia) to `ap-south-1` (Mumbai) next to Zoho Inventory IN (`zohoapis.in`) and switched `inprocess` mode to a persistent daemon event loop with a pooled `httpx.AsyncClient`. Measured live:
+
+| Operation | `us-east-1` (fresh client/call) | `ap-south-1` (pooled loop) |
+| --- | --- | --- |
+| `orders_search_sales_orders` | `2,113 ms` | `259 ms` |
+| `orders_list_sales_orders` (confirmed) | `810 ms` | `215 ms` |
+| `orders_get_sales_order` (direct ID) | `1,006 ms` | `462 ms` |
+| Cold-start 3-tool turn | `7.4s` (`1,375 ms` avg tool) | `4.9s` (`450 ms` avg tool) |
+| Warm single-tool turn (`Rs. 24,977.00`) | `2.4s` | `1.79s` |
+
+All globally unique resource names (S3 buckets, CloudFront OAC, CloudFront Function, IAM role) include `${AWS::Region}` so cross-region blue-green deploys never collide.
 
 ## What blocked the original deployment (resolved)
 
@@ -59,6 +73,6 @@ Full write-up in [docs/06-WHAT-BROKE.md](../docs/06-WHAT-BROKE.md).
 ## Usage
 
 ```bash
-.venv/Scripts/python infra/deploy.py
-.venv/Scripts/python infra/teardown.py --yes
+.venv/Scripts/python infra/deploy.py --region ap-south-1
+.venv/Scripts/python infra/teardown.py --yes --region ap-south-1
 ```
